@@ -42,9 +42,26 @@ func TestPlugin(t *testing.T) {
 	}
 	a := assert.New(t)
 	backoff := gr.NewConstant(time.Second)
-	err := Retry(stopCtx, backoff, op)
+	err := Retry(stopCtx, FromAttemptFunc(backoff), op)
 	a.NoError(err)
 	a.Equal(retries, counter-1)
+}
+
+func TestFromAttemptFuncMaxRetries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stopCtx := stopper.WithContext(ctx)
+	counter := 0
+	op := func(ctx *stopper.Context) error {
+		counter++
+		return ErrRetriable
+	}
+	a := assert.New(t)
+	backoff := gr.WithMaxRetries(3, gr.NewConstant(time.Millisecond))
+	err := Retry(stopCtx, FromAttemptFunc(backoff), op)
+	a.ErrorIs(err, ErrMaxRetries)
+	// The initial attempt plus 3 retries.
+	a.Equal(4, counter)
 }
 
 func TestRetry(t *testing.T) {

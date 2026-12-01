@@ -42,8 +42,29 @@ type Backoff interface {
 	Next() (time.Duration, bool)
 }
 
+// FromAttemptFunc adapts a stateless backoff keyed by attempt number (starting
+// at 0) to Backoff. Use it to wrap https://github.com/sethvargo/go-retry backoffs:
+//
+//	FromAttemptFunc(gr.WithJitter(10*time.Millisecond, gr.NewConstant(time.Second)))
+func FromAttemptFunc(next func(attempt uint64) (time.Duration, bool)) Backoff {
+	return &attemptBackoff{next: next}
+}
+
+type attemptBackoff struct {
+	next    func(uint64) (time.Duration, bool)
+	attempt uint64
+}
+
+var _ Backoff = &attemptBackoff{}
+
+// Next implements Backoff.
+func (a *attemptBackoff) Next() (time.Duration, bool) {
+	d, stop := a.next(a.attempt)
+	a.attempt++
+	return d, stop
+}
+
 // Retry the operation, using the given backoff strategy, if you get a retriable error.
-// Backoff strategies from https://github.com/sethvargo/go-retry can be used as well.
 func Retry(ctx *stopper.Context, strategy Backoff, op Operation) error {
 	for {
 		if err := op(ctx); err == nil || !errors.Is(err, ErrRetriable) {
