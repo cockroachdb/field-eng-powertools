@@ -73,6 +73,7 @@ func TestWakerDebounce(t *testing.T) {
 	a := assert.New(t)
 	feed := idleFeed(t)
 	hub := NewWakeups(feed, debounce)
+	t.Cleanup(hub.Close)
 	waker := hub.Watch(nil)
 
 	wake, live := waker.Get()
@@ -134,6 +135,7 @@ func TestWakeupsFilterAndState(t *testing.T) {
 	wakeTwo, _ = two.Get()
 	cursor := hlc.From(time.Now())
 	attempt := feed.begin(cursor)
+	t.Cleanup(func() { feed.end(attempt) }) // Stops the lag timer.
 	a.NoError(feed.catchUp(t.Context(), cursor))
 	a.True(isClosed(wakeOne))
 	a.True(isClosed(wakeTwo))

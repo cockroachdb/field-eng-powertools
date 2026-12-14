@@ -63,10 +63,20 @@ feed.Subscribe(changefeed.Handler{
 		}
 		t.publish(row.Table, row.Key, row.After, row.Updated)
 	},
-	// Restarting or lagged: serve subscribers from the table until the
-	// feed is running again.
-	State: t.feedStateChanged,
 })
+// Restarting or lagged: serve subscribers from the table until the feed
+// is running again. Watch Feed.State rather than Handler.State, which
+// waits behind every subscriber's handlers.
+go func() {
+	for ctx.Err() == nil {
+		state, changed := feed.State()
+		t.feedStateChanged(state)
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+	}
+}()
 if err := feed.Started(ctx); errors.Is(err, changefeed.ErrPermanent) {
 	t.fallBackToPolling(err)
 }
@@ -169,7 +179,7 @@ func Wait(ctx context.Context, id uuid.UUID) (State, error) {
 A wait on other rows (for example "every child of X has finished")
 matches on `After` instead. Decode only the needed column, and only for
 rows of the right table:
-`var after struct{ Parent string `json:"parent_id"` }`.
+``var after struct{ Parent string `json:"parent_id"` }``.
 
 **Drops** the ticker, about 4 lines, and adds about as many. The line
 count is roughly even. The gain is latency (one poll interval down to

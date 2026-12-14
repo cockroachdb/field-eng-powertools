@@ -71,16 +71,18 @@ func NewWakeups(feed *Feed, debounce time.Duration) *Wakeups {
 		},
 		Row: w.row,
 	})
-	go w.watchState()
+	// Take the channel now: a state change after NewWakeups returns must
+	// wake the wakers, however late the goroutine starts.
+	_, changed := feed.State()
+	go w.watchState(changed)
 	return w
 }
 
-// watchState wakes every waker each time the feed's state changes. It
-// watches the state itself, rather than through a Handler, so that
-// wakers learn that the feed is lagged even while a handler holds the
-// feed up.
-func (w *Wakeups) watchState() {
-	_, changed := w.feed.State()
+// watchState wakes every waker each time the feed's state changes,
+// starting with the change that closes changed. It watches the state
+// itself, rather than through a Handler, so that wakers learn that the
+// feed is lagged even while a handler holds the feed up.
+func (w *Wakeups) watchState(changed <-chan struct{}) {
 	for {
 		select {
 		case <-changed:

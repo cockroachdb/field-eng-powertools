@@ -101,7 +101,9 @@ type Health struct {
 // drop and make the consumer re-read when full, as [Wakeups] does with
 // notifications. A feed whose handlers hold it up is no longer live:
 // once its resolved timestamp trails the clock by [Config.ResolvedLag],
-// it enters [StateLagged] even while a handler is still running.
+// [Feed.State] and [Feed.Health] report [StateLagged] even while a
+// handler is still running, but State handlers hear of it only once
+// that handler returns.
 type Handler struct {
 	// CatchUp is called each time a feed starts, the first time
 	// included, once the feed's cursor is taken and before its
@@ -130,7 +132,10 @@ type Handler struct {
 	Row func(row Row)
 	// State is called with the feed's state when it changes. Calls
 	// never repeat a state, but a state that lasts only briefly may be
-	// skipped.
+	// skipped. Like every handler call, it waits for the call in
+	// progress, so it comes late while any handler blocks. A consumer
+	// that must learn promptly that the feed is no longer live should
+	// watch [Feed.State] from a goroutine of its own, as [Wakeups] does.
 	State func(state State)
 }
 

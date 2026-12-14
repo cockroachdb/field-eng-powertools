@@ -187,6 +187,10 @@ func TestSanitize(t *testing.T) {
 	a.EqualError(bad.sanitize(), "liveness must exceed the resolved interval")
 
 	bad = cfg
+	bad.ResolvedLag = bad.Resolved
+	a.EqualError(bad.sanitize(), "resolved lag must exceed the resolved interval")
+
+	bad = cfg
 	bad.Resolved = time.Microsecond
 	a.EqualError(bad.sanitize(), "resolved interval must be at least one millisecond")
 

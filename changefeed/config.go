@@ -92,7 +92,12 @@ type Config struct {
 	// resolved timestamp trails the local clock by more than this:
 	// changes are then being delivered late, typically during a node
 	// drain, a range event or overload, and consumers that need low
-	// latency should read the table instead. Default ten seconds.
+	// latency should read the table instead. Resolved timestamps always
+	// trail the clock by the cluster's closed timestamp target duration
+	// (kv.closed_timestamp.target_duration, three seconds by default),
+	// and by up to Resolved more just before each one arrives, so
+	// ResolvedLag must exceed Resolved and should exceed it by more than
+	// that. Default ten seconds.
 	ResolvedLag time.Duration
 	// Startup is how long a new feed must run without an error, if it
 	// has delivered no row, before it counts as running. Errors such as
@@ -146,6 +151,8 @@ func (c *Config) sanitize() error {
 		return errors.New("resolved interval must be at least one millisecond")
 	case c.Liveness <= c.Resolved:
 		return errors.New("liveness must exceed the resolved interval")
+	case c.ResolvedLag <= c.Resolved:
+		return errors.New("resolved lag must exceed the resolved interval")
 	case c.BackoffInitial < time.Millisecond:
 		return errors.New("initial backoff must be at least one millisecond")
 	case c.BackoffMax < c.BackoffInitial:
