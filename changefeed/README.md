@@ -16,6 +16,7 @@ if err != nil {
 }
 // Subscribe handlers and create Wakeups before Run, so they get the first CatchUp.
 wakeups := changefeed.NewWakeups(feed, changefeed.DefaultDebounce)
+// ... set up the consumers below, then:
 go func() { _ = feed.Run(ctx) }() // Or stopper: ctx.Go(func(ctx *stopper.Context) error { return feed.Run(ctx) })
 ```
 
@@ -46,8 +47,10 @@ own ordering, gap filling and fan-out to subscribers, subscribes a
 feed.Subscribe(changefeed.Handler{
 	// Before each new feed's rows: send every subscriber back to the
 	// table, reading AS OF SYSTEM TIME cursor, so that the read and the
-	// feed meet without overlap. (Fall back to the current time if the
-	// reading gateway reports that cursor "is in the future".)
+	// feed meet without overlap or gap. (If the reading gateway reports
+	// that cursor "is in the future", its clock is far behind: retry
+	// shortly rather than read at the current time, which would leave a
+	// gap.)
 	CatchUp: func(ctx context.Context, cursor hlc.Time) error {
 		t.resyncAll(cursor)
 		return nil

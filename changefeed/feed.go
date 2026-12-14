@@ -110,9 +110,12 @@ type Handler struct {
 	// statement runs. The feed will deliver every change committed
 	// after cursor, so CatchUp is where a consumer re-reads what a
 	// restart may have missed: everything up to cursor. A read AS OF
-	// SYSTEM TIME cursor meets the feed exactly; a read at the current
-	// time overlaps it. The new feed's rows reach Row only after every
-	// CatchUp has returned.
+	// SYSTEM TIME cursor meets the feed exactly, on any gateway. A read
+	// at the current time overlaps the feed only if the reading
+	// gateway's clock has passed cursor, which a gateway whose clock
+	// trails the feed's may not have, so prefer AS OF SYSTEM TIME
+	// cursor. The new feed's rows reach Row only after every CatchUp has
+	// returned.
 	//
 	// If CatchUp returns an error, the feed restarts with backoff at a
 	// fresh cursor and calls every CatchUp again; such an error never
@@ -317,6 +320,12 @@ func (f *Feed) attempt(ctx context.Context) (progressed bool, _ error) {
 		defer cancel()
 		_ = conn.Close(closeCtx)
 	}()
+
+	// A pool's connection settings may include a statement timeout,
+	// which would cancel the feed's statement: it never ends.
+	if _, err := conn.Exec(setupCtx, "SET statement_timeout = 0"); err != nil {
+		return false, fmt.Errorf("clear statement timeout: %w", err)
+	}
 
 	if !f.cfg.skipRangefeedCheck {
 		enabled, err := RangefeedsEnabled(setupCtx, conn)

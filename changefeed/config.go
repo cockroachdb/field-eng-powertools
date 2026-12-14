@@ -68,7 +68,9 @@ type Config struct {
 	// connection from a copy of it and closes that connection when the
 	// feed ends: a sinkless changefeed can only be stopped by closing
 	// its connection, so the connection must never return to a pool.
-	// For a pool, pass pool.Config().ConnConfig.
+	// For a pool, pass pool.Config().ConnConfig. The feed clears any
+	// statement_timeout on its connection, since its statement never
+	// ends.
 	ConnConfig *pgx.ConnConfig
 	// Dial, if set, opens each feed's connection instead of
 	// [pgx.ConnectConfig].
@@ -104,10 +106,11 @@ type Config struct {
 	// a missing privilege or disabled rangefeeds arrive within
 	// milliseconds. Default one second.
 	Startup time.Duration
-	// BackoffInitial and BackoffMax bound the delay between restarts,
-	// which doubles from BackoffInitial up to BackoffMax, with jitter.
-	// The delay starts over once a feed has delivered a resolved
-	// timestamp. Defaults half a second and ten seconds.
+	// BackoffInitial and BackoffMax set the delay between restarts,
+	// which doubles from BackoffInitial up to BackoffMax. Jitter makes
+	// each delay up to a quarter shorter or longer than that. The delay
+	// starts over once a feed has delivered a resolved timestamp.
+	// Defaults half a second and ten seconds.
 	BackoffInitial time.Duration
 	BackoffMax     time.Duration
 

@@ -396,6 +396,27 @@ func TestFeedRangefeedsDisabled(t *testing.T) {
 
 // TestFeedStopper checks that a feed run by a stopper returns as soon
 // as the stopper begins to stop.
+// TestFeedStatementTimeout checks that a statement timeout in the
+// connection settings, as a pool may have, does not end the feed.
+func TestFeedStatementTimeout(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.exec(t, "CREATE TABLE {db}.t (k INT PRIMARY KEY)")
+
+	var rec recorder
+	cfg := f.config(Target{Table: f.table("t")})
+	cfg.ConnConfig = cfg.ConnConfig.Copy()
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "2s"
+	feed := start(t, cfg, rec.handler())
+	feed.requireStarted(t)
+
+	// Resolved timestamps trail the clock, so this outlasts the timeout
+	// by several seconds.
+	rec.waitResolved(t, hlc.From(time.Now().Add(3*time.Second)))
+	assert.Zero(t, feed.Health().Restarts)
+	assert.Len(t, rec.cursors(), 1)
+}
+
 func TestFeedStopper(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -462,6 +483,7 @@ func TestSubscribe(t *testing.T) {
 
 	cursor := hlc.From(time.Now())
 	attempt := feed.begin(cursor)
+	t.Cleanup(func() { feed.end(attempt) }) // Stops the lag timer.
 	r.NoError(feed.catchUp(t.Context(), cursor))
 	feed.deliver(attempt, Row{Table: "t", Key: json.RawMessage(`[1]`), Updated: cursor.Next()})
 	removeA()

@@ -42,6 +42,9 @@ const DefaultDebounce = 100 * time.Millisecond
 // wake-up. Every waker is also woken each time the feed starts, so that
 // consumers re-read what a restart may have missed, and each time the
 // feed's state changes, so that consumers learn when to poll instead.
+// A re-read at the current time on a gateway whose clock trails the
+// feed's can miss a change committed within that skew before the
+// feed's cursor; the consumer's safety interval covers it.
 type Wakeups struct {
 	feed        *Feed
 	debounce    time.Duration
