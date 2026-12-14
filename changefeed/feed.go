@@ -52,8 +52,9 @@ const (
 	// StateRunning is a feed that is delivering changes as they commit.
 	StateRunning State = "running"
 	// StateLagged is a running feed whose resolved timestamp trails the
-	// clock by more than [Config.ResolvedLag]: changes still arrive, but
-	// late.
+	// clock by more than [Config.ResolvedLag], because the cluster is
+	// behind or because handlers hold the feed up: changes still arrive,
+	// but late.
 	StateLagged State = "lagged"
 	// StateRestarting is a feed that failed or fell silent and is
 	// waiting to start again at a fresh cursor.
@@ -98,7 +99,9 @@ type Health struct {
 // slow handler delays every other handler and the feed itself. Hand
 // long work to another goroutine, or fan rows out through buffers that
 // drop and make the consumer re-read when full, as [Wakeups] does with
-// notifications.
+// notifications. A feed whose handlers hold it up is no longer live:
+// once its resolved timestamp trails the clock by [Config.ResolvedLag],
+// it enters [StateLagged] even while a handler is still running.
 type Handler struct {
 	// CatchUp is called each time a feed starts, the first time
 	// included, once the feed's cursor is taken and before its
@@ -107,17 +110,27 @@ type Handler struct {
 	// restart may have missed: everything up to cursor. A read AS OF
 	// SYSTEM TIME cursor meets the feed exactly; a read at the current
 	// time overlaps it. The new feed's rows reach Row only after every
-	// CatchUp has returned. If CatchUp returns an error, the feed
-	// restarts with backoff at a fresh cursor and calls it again; such an
-	// error never stops the feed.
+	// CatchUp has returned.
+	//
+	// If CatchUp returns an error, the feed restarts with backoff at a
+	// fresh cursor and calls every CatchUp again; such an error never
+	// stops the feed. The feed is shared, so the restart takes it down
+	// for every subscriber, and a CatchUp that keeps failing keeps it
+	// down. Return an error only for a failure that a later attempt may
+	// not repeat, such as a failed read.
 	CatchUp func(ctx context.Context, cursor hlc.Time) error
 	// Row receives every decoded row, changes and resolved timestamps,
-	// in the order the feed delivers them. Changes to one key arrive in
-	// timestamp order but may be delivered more than once, for example
-	// after a range split; changes to different keys are not ordered
-	// relative to each other.
+	// in the order the feed delivers them. The feed delivers each change
+	// at least once. The first delivery of each change to a key comes in
+	// timestamp order, but a change may be delivered again later, after
+	// newer changes to the same key, for example after a range split. A
+	// consumer that keeps the latest version of a key must therefore
+	// ignore a row whose Updated is not after the version it holds.
+	// Changes to different keys are not ordered relative to each other.
 	Row func(row Row)
-	// State is called with the feed's new state on each change.
+	// State is called with the feed's state when it changes. Calls
+	// never repeat a state, but a state that lasts only briefly may be
+	// skipped.
 	State func(state State)
 }
 
@@ -140,8 +153,12 @@ type Feed struct {
 	subscribeMu sync.Mutex
 
 	// dispatchMu serializes handler calls and state changes: rows and
-	// restarts on the Run goroutine, startup confirmation on a timer.
+	// restarts on the Run goroutine, startup confirmation and the lag
+	// check on timers.
 	dispatchMu sync.Mutex
+	// notified is the state last passed to the State handlers. It is
+	// guarded by dispatchMu.
+	notified State
 
 	ran     atomic.Bool
 	started chan struct{} // Closed when a feed first starts.
@@ -158,6 +175,10 @@ type Feed struct {
 		attempt     uint64
 		confirmed   bool // The feed in progress has started.
 		everStarted bool
+		// lagTimer checks the resolved lag of the feed in progress, which
+		// rows do too, so that a feed whose handlers hold it up still
+		// becomes lagged.
+		lagTimer    *time.Timer
 		cursor      hlc.Time
 		resolved    hlc.Time
 		restarts    int
@@ -180,6 +201,7 @@ func New(cfg Config) (*Feed, error) {
 		done:    make(chan struct{}),
 	}
 	f.handlers.Store(&[]*subscription{})
+	f.notified = StateStarting
 	f.mu.state = StateStarting
 	f.mu.since = cfg.now()
 	f.mu.changed = make(chan struct{})
@@ -386,12 +408,16 @@ func (f *Feed) begin(cursor hlc.Time) uint64 {
 }
 
 // end marks the feed of the given attempt as over, so that a startup
-// timer that fires late does not confirm it.
+// or lag timer that fires late does nothing.
 func (f *Feed) end(attempt uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.mu.attempt == attempt {
 		f.mu.attempt++
+	}
+	if f.mu.lagTimer != nil {
+		f.mu.lagTimer.Stop()
+		f.mu.lagTimer = nil
 	}
 }
 
@@ -429,7 +455,8 @@ func (f *Feed) confirmLocked(attempt uint64) {
 	first := !f.mu.everStarted
 	f.mu.everStarted = true
 	restarts, cursor := f.mu.restarts, f.mu.cursor
-	changed := f.enterLocked(StateRunning)
+	f.enterLocked(StateRunning)
+	f.armLagLocked(attempt, f.cfg.now())
 	f.mu.Unlock()
 
 	if first {
@@ -438,9 +465,7 @@ func (f *Feed) confirmLocked(attempt uint64) {
 	} else {
 		f.cfg.Logger.Info("changefeed restarted", "cursor", cursor, "restarts", restarts)
 	}
-	if changed {
-		f.notifyState(StateRunning)
-	}
+	f.notifyState()
 }
 
 // deliver runs the lag check on a row and hands it to the handlers.
@@ -453,6 +478,7 @@ func (f *Feed) deliver(attempt uint64, row Row) {
 	f.mu.Lock()
 	if row.IsResolved() && hlc.Compare(row.Resolved, f.mu.resolved) > 0 {
 		f.mu.resolved = row.Resolved
+		f.armLagLocked(attempt, now)
 	}
 	lag := now.Sub(f.mu.resolved.Wall())
 	var next State
@@ -462,22 +488,67 @@ func (f *Feed) deliver(attempt uint64, row Row) {
 		f.mu.lagEpisodes++
 	case lag <= f.cfg.ResolvedLag && f.mu.state == StateLagged:
 		next = StateRunning
+		f.armLagLocked(attempt, now)
 	}
 	changed := next != "" && f.enterLocked(next)
 	f.mu.Unlock()
 
 	if changed {
-		if next == StateLagged {
-			f.cfg.Logger.Warn("changefeed is behind", "resolved_lag", lag)
-		} else {
-			f.cfg.Logger.Info("changefeed is current again", "resolved_lag", lag)
-		}
-		f.notifyState(next)
+		f.logLag(next, lag)
 	}
+	f.notifyState()
 	for _, sub := range *f.handlers.Load() {
 		if sub.h.Row != nil {
 			sub.h.Row(row)
 		}
+	}
+}
+
+// armLagLocked schedules a lag check for when the feed's resolved
+// timestamp, unless it advances first, will trail the clock by more
+// than [Config.ResolvedLag]. f.mu must be held.
+func (f *Feed) armLagLocked(attempt uint64, now time.Time) {
+	delay := f.mu.resolved.Wall().Add(f.cfg.ResolvedLag).Sub(now) + time.Millisecond
+	if f.mu.lagTimer != nil {
+		f.mu.lagTimer.Reset(delay)
+		return
+	}
+	f.mu.lagTimer = time.AfterFunc(delay, func() { f.checkLag(attempt) })
+}
+
+// checkLag moves a running feed whose resolved timestamp has fallen
+// behind to the lagged state. Unlike the check in deliver, it does not
+// wait for a row, so it catches a feed whose handlers hold it up.
+func (f *Feed) checkLag(attempt uint64) {
+	now := f.cfg.now()
+	f.mu.Lock()
+	if f.mu.attempt != attempt || f.mu.state != StateRunning {
+		// Rows move a lagged feed back to running, and arm the check again.
+		f.mu.Unlock()
+		return
+	}
+	lag := now.Sub(f.mu.resolved.Wall())
+	if lag <= f.cfg.ResolvedLag {
+		f.armLagLocked(attempt, now)
+		f.mu.Unlock()
+		return
+	}
+	f.mu.lagEpisodes++
+	f.enterLocked(StateLagged)
+	f.mu.Unlock()
+
+	f.logLag(StateLagged, lag)
+	f.dispatchMu.Lock()
+	defer f.dispatchMu.Unlock()
+	f.notifyState()
+}
+
+// logLag logs a move between the running and lagged states.
+func (f *Feed) logLag(state State, lag time.Duration) {
+	if state == StateLagged {
+		f.cfg.Logger.Warn("changefeed is behind", "resolved_lag", lag)
+	} else {
+		f.cfg.Logger.Info("changefeed is current again", "resolved_lag", lag)
 	}
 }
 
@@ -491,9 +562,8 @@ func (f *Feed) restart(err error, delay time.Duration) {
 	f.mu.restartErr = err
 	wasLive := f.mu.state == StateRunning || f.mu.state == StateLagged
 	firstFailure := f.mu.restarts == 1
-	changed := false
 	if f.mu.everStarted {
-		changed = f.enterLocked(StateRestarting)
+		f.enterLocked(StateRestarting)
 	}
 	f.mu.Unlock()
 
@@ -502,9 +572,7 @@ func (f *Feed) restart(err error, delay time.Duration) {
 	} else {
 		f.cfg.Logger.Debug("changefeed restart failed", "error", err, "delay", delay)
 	}
-	if changed {
-		f.notifyState(StateRestarting)
-	}
+	f.notifyState()
 }
 
 // finish records the end of Run.
@@ -514,11 +582,9 @@ func (f *Feed) finish(state State, err error) {
 	f.mu.Lock()
 	f.mu.attempt++
 	f.mu.err = err
-	changed := f.enterLocked(state)
+	f.enterLocked(state)
 	f.mu.Unlock()
-	if changed {
-		f.notifyState(state)
-	}
+	f.notifyState()
 }
 
 // enterLocked moves to state and reports whether it changed. f.mu must
@@ -534,8 +600,16 @@ func (f *Feed) enterLocked(state State) bool {
 	return true
 }
 
-// notifyState calls every handler's State. dispatchMu must be held.
-func (f *Feed) notifyState(state State) {
+// notifyState calls every handler's State with the current state, if
+// it differs from the last one they were given. It reads the state
+// afresh, so that a notification delayed behind a handler cannot report
+// a state the feed has since left. dispatchMu must be held.
+func (f *Feed) notifyState() {
+	state, _ := f.State()
+	if state == f.notified {
+		return
+	}
+	f.notified = state
 	for _, sub := range *f.handlers.Load() {
 		if sub.h.State != nil {
 			sub.h.State(state)

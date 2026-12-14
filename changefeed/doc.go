@@ -45,9 +45,11 @@
 // [Feed.Health] and [Feed.State] report what the feed is doing.
 //
 // One process should run one Feed and share it: [Feed.Subscribe]
-// accepts any number of handlers. Handlers run on the feed's goroutine
-// and must not block, so the feed fans out to consumers in memory
-// without a slow consumer holding up the others.
+// accepts any number of handlers, so the feed fans out to consumers in
+// memory. The feed calls handlers one at a time, never concurrently,
+// and they must not block: a handler that blocks holds up the feed and
+// every other handler, and the feed becomes lagged. An error from any
+// handler's CatchUp restarts the feed for all of them.
 //
 // # Wake-ups
 //

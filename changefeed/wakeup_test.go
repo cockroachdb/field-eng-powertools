@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,7 +142,7 @@ func TestWakeupsFilterAndState(t *testing.T) {
 	wakeOne, live := one.Get()
 	a.False(live)
 	feed.confirm(attempt)
-	a.True(isClosed(wakeOne))
+	a.True(waitClosed(wakeOne, time.Second))
 	_, live = one.Get()
 	a.True(live)
 
@@ -253,4 +254,71 @@ func TestWakeups(t *testing.T) {
 	r.waitState(t, StateRunning)
 	_, live = one.Get()
 	assert.True(t, live)
+}
+
+// TestWakeupsBlockedHandler checks that a handler that holds the feed
+// up makes the feed lagged, and its wakers not live, without waiting for
+// the handler to return.
+func TestWakeupsBlockedHandler(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.exec(t, "CREATE TABLE {db}.t (k INT PRIMARY KEY)")
+
+	cfg := f.config(Target{Table: f.table("t")})
+	cfg.Resolved = 200 * time.Millisecond
+	// Resolved timestamps trail the clock by the closed timestamp target
+	// duration, three seconds by default.
+	cfg.ResolvedLag = 6 * time.Second
+	feed, err := New(cfg)
+	require.NoError(t, err)
+	hub := NewWakeups(feed, 0)
+	t.Cleanup(hub.Close)
+	waker := hub.Watch(nil)
+
+	var states []State
+	var statesMu sync.Mutex
+	var block atomic.Bool
+	unblock := make(chan struct{})
+	feed.Subscribe(Handler{
+		Row: func(Row) {
+			if block.Load() {
+				<-unblock
+			}
+		},
+		State: func(state State) {
+			statesMu.Lock()
+			defer statesMu.Unlock()
+			states = append(states, state)
+		},
+	})
+	r := run(t, feed)
+	release := sync.OnceFunc(func() { close(unblock) })
+	t.Cleanup(release) // Before the feed's cleanup, which waits for Run.
+	r.requireStarted(t)
+	r.waitState(t, StateRunning)
+	wake, live := waker.Get()
+	require.True(t, live)
+
+	blocked := time.Now()
+	block.Store(true)
+	r.waitState(t, StateLagged)
+	t.Logf("lagged %s after the handler blocked", time.Since(blocked))
+	assert.True(t, waitClosed(wake, time.Second), "the state change woke the waker")
+	_, live = waker.Get()
+	assert.False(t, live)
+	assert.Equal(t, 1, feed.Health().LagEpisodes)
+
+	block.Store(false)
+	release()
+	r.waitState(t, StateRunning)
+	_, live = waker.Get()
+	assert.True(t, live)
+	assert.Zero(t, feed.Health().Restarts)
+
+	statesMu.Lock()
+	defer statesMu.Unlock()
+	t.Logf("states: %v", states)
+	for i := 1; i < len(states); i++ {
+		assert.NotEqual(t, states[i-1], states[i], "state %d repeats", i)
+	}
 }

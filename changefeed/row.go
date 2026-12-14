@@ -32,7 +32,8 @@ type Row struct {
 	// Table names the target the change belongs to, as the feed writes
 	// it: the bare table name without database or schema, followed by
 	// "." and the family name for a [Target] with a Family. It is empty
-	// for a resolved timestamp.
+	// for a resolved timestamp. Targets in different databases or
+	// schemas that share a table name cannot be told apart.
 	Table string
 	// Key is the changed row's primary key as a JSON array, e.g.
 	// ["4d1c...", 7]. CockroachDB writes it with a space after each

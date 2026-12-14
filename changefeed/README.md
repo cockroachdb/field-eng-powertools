@@ -53,7 +53,9 @@ feed.Subscribe(changefeed.Handler{
 		return nil
 	},
 	// Must not block: publish into bounded per-key buffers that drop
-	// and make the subscriber re-read when full.
+	// and make the subscriber re-read when full. A change can come
+	// again after newer ones, so skip a row whose Updated is not after
+	// the version already published for its key.
 	Row: func(row changefeed.Row) {
 		if row.IsResolved() {
 			t.checkLag(row.Resolved) // Optional: the feed already tracks resolved lag.
@@ -75,8 +77,9 @@ choice, run/restart/attempt loop with backoff, liveness timer, error
 classification, health counters, HLC cursor type and envelope decoding.
 In an existing production tailer that is roughly 300 to 400 lines, plus
 their tests. **Keeps** decoding of its own tables' `After` JSON,
-per-key buffers, gap and tail checks, any row-level lag check (from
-`Row.Updated`), table reads and the switch to polling.
+per-key buffers and de-duplication by `Row.Updated`, gap and tail
+checks, any row-level lag check (from `Row.Updated`), table reads and
+the switch to polling.
 
 ## 2. A queue worker
 

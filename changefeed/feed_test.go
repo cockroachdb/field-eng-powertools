@@ -300,6 +300,18 @@ func TestFeedPermanentErrors(t *testing.T) {
 			ErrUnknownTarget)
 	})
 
+	t.Run("view", func(t *testing.T) {
+		t.Parallel()
+		f.exec(t, "CREATE VIEW {db}.v AS SELECT k FROM {db}.t")
+		requireStopped(t, f.config(Target{Table: f.table("v")}), ErrUnsupported)
+	})
+
+	t.Run("sequence", func(t *testing.T) {
+		t.Parallel()
+		f.exec(t, "CREATE SEQUENCE {db}.s")
+		requireStopped(t, f.config(Target{Table: f.table("s")}), ErrUnsupported)
+	})
+
 	t.Run("no select privilege", func(t *testing.T) {
 		t.Parallel()
 		f.exec(t, "CREATE USER IF NOT EXISTS cf_noselect")

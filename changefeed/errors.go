@@ -18,6 +18,7 @@ package changefeed
 
 import (
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -43,8 +44,9 @@ var (
 	// ErrUnknownTarget reports that a target table or column family does
 	// not exist or was dropped.
 	ErrUnknownTarget = errors.New("a target table or column family does not exist")
-	// ErrUnsupported reports that the server rejects the statement or
-	// one of its options, as a different version might.
+	// ErrUnsupported reports that the server rejects the statement, one
+	// of its options or one of its targets: a view, a virtual table, a
+	// sequence or a system table.
 	ErrUnsupported = errors.New("the server does not support the changefeed statement")
 )
 
@@ -84,9 +86,21 @@ func (e *PermanentError) Unwrap() []error { return []error{ErrPermanent, e.Kind,
 const (
 	codeInsufficientPrivilege = "42501"
 	codeInvalidCatalogName    = "3D000"
+	codeInvalidParameterValue = "22023"
 	codeSyntaxError           = "42601"
 	codeUndefinedTable        = "42P01"
 )
+
+// unsupportedTargets are the messages of targets that a changefeed can
+// never watch. An offline table, which an import or restore leaves
+// behind for a while, is not one of them.
+var unsupportedTargets = []string{
+	"CHANGEFEED cannot target views",
+	"CHANGEFEED cannot target virtual tables",
+	"CHANGEFEED cannot target sequences",
+	"CHANGEFEEDs are not supported on system tables",
+	"changefeed cannot target the system database",
+}
 
 // Classify returns the permanent error kind of err, or nil if err is
 // worth retrying at a fresh cursor. The server reports most changefeed
@@ -119,11 +133,21 @@ func Classify(err error) error {
 		strings.Contains(message, "cannot now target a table with"):
 		return ErrColumnFamilies
 	case pgErr.Code == codeInvalidCatalogName || pgErr.Code == codeUndefinedTable ||
-		strings.Contains(message, "failed to resolve targets in the CHANGEFEED stmt") ||
+		// The server wraps every error from resolving the targets,
+		// transient ones included, so the cause must be a missing one.
+		strings.Contains(message, "failed to resolve targets in the CHANGEFEED stmt") &&
+			strings.Contains(message, "does not exist") ||
 		strings.Contains(message, "nonexistent or removed column family"):
 		return ErrUnknownTarget
 	case pgErr.Code == codeSyntaxError ||
-		strings.Contains(message, "unknown") && strings.Contains(message, "option"):
+		strings.HasPrefix(message, "invalid option ") ||
+		// Only some of these: a cursor ahead of the clock is 22023 too.
+		pgErr.Code == codeInvalidParameterValue &&
+			(strings.HasPrefix(message, "unknown ") ||
+				strings.Contains(message, "problem parsing option")) ||
+		slices.ContainsFunc(unsupportedTargets, func(target string) bool {
+			return strings.Contains(message, target)
+		}):
 		return ErrUnsupported
 	}
 	return nil

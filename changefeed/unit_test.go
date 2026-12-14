@@ -54,14 +54,30 @@ func TestClassify(t *testing.T) {
 			ErrColumnFamilies},
 		{"unknown table", &pgconn.PgError{Code: "XXUUU", Message: "failed to resolve targets in the " +
 			`CHANGEFEED stmt: table "nope" does not exist`}, ErrUnknownTarget},
+		{"target resolution", &pgconn.PgError{Code: "XXUUU", Message: "failed to resolve targets in " +
+			"the CHANGEFEED stmt: result is ambiguous: context deadline exceeded"}, nil},
 		{"dropped table", &pgconn.PgError{Code: "42P01",
 			Message: `relation "dropme" is being dropped`}, ErrUnknownTarget},
 		{"unknown family", &pgconn.PgError{Code: "XXUUU", Message: "CHANGEFEED targeting " +
 			"nonexistent or removed column family nope of table fam"}, ErrUnknownTarget},
 		{"unknown database", &pgconn.PgError{Code: "3D000"}, ErrUnknownTarget},
 		{"syntax", &pgconn.PgError{Code: "42601"}, ErrUnsupported},
-		{"option", &pgconn.PgError{Code: "XXUUU", Message: "unknown changefeed option: foo"},
+		{"option", &pgconn.PgError{Code: "XXUUU", Message: `invalid option "bogus_option"`},
 			ErrUnsupported},
+		{"option value", &pgconn.PgError{Code: "22023", Message: "unknown schema_change_policy: " +
+			"bogus, valid values are: 'backfill', 'nobackfill', 'stop'"}, ErrUnsupported},
+		{"option parse", &pgconn.PgError{Code: "22023",
+			Message: `problem parsing option resolved: time: invalid duration "x"`}, ErrUnsupported},
+		{"view", &pgconn.PgError{Code: "XXUUU", Message: "CHANGEFEED cannot target views: v"},
+			ErrUnsupported},
+		{"sequence", &pgconn.PgError{Code: "XXUUU", Message: "CHANGEFEED cannot target sequences: s"},
+			ErrUnsupported},
+		{"virtual table", &pgconn.PgError{Code: "XXUUU",
+			Message: "CHANGEFEED cannot target virtual tables: pg_class"}, ErrUnsupported},
+		{"system table", &pgconn.PgError{Code: "XXUUU",
+			Message: "CHANGEFEEDs are not supported on system tables"}, ErrUnsupported},
+		{"offline table", &pgconn.PgError{Code: "XXUUU", Message: "CHANGEFEED cannot target offline " +
+			`table: t (offline reason: "importing")`}, nil},
 		{"future cursor", &pgconn.PgError{Code: "22023",
 			Message: "AS OF SYSTEM TIME: timestamp '...' is in the future"}, nil},
 		{"wrapped", fmt.Errorf("feed: %w", &pgconn.PgError{Code: "42501"}), ErrPrivilege},

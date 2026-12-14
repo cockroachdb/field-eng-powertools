@@ -47,6 +47,7 @@ type Wakeups struct {
 	debounce    time.Duration
 	unsubscribe func()
 	closed      atomic.Bool
+	stop        chan struct{} // Closed by Close.
 
 	// wakers is replaced, never modified, so that the feed can match rows
 	// without a lock. mu serializes the replacements.
@@ -58,26 +59,50 @@ type Wakeups struct {
 // debounced: a waker fires at once on a matching row, and then at most
 // once per debounce interval while matching rows keep arriving, the
 // last time after the last of them. Zero disables debouncing. See
-// [DefaultDebounce].
+// [DefaultDebounce]. Call [Wakeups.Close] to release it before the feed
+// ends.
 func NewWakeups(feed *Feed, debounce time.Duration) *Wakeups {
-	w := &Wakeups{feed: feed, debounce: debounce}
+	w := &Wakeups{feed: feed, debounce: debounce, stop: make(chan struct{})}
 	w.wakers.Store(&[]*Waker{})
 	w.unsubscribe = feed.Subscribe(Handler{
 		CatchUp: func(context.Context, hlc.Time) error {
 			w.wakeAll()
 			return nil
 		},
-		Row:   w.row,
-		State: func(State) { w.wakeAll() },
+		Row: w.row,
 	})
+	go w.watchState()
 	return w
 }
 
+// watchState wakes every waker each time the feed's state changes. It
+// watches the state itself, rather than through a Handler, so that
+// wakers learn that the feed is lagged even while a handler holds the
+// feed up.
+func (w *Wakeups) watchState() {
+	_, changed := w.feed.State()
+	for {
+		select {
+		case <-changed:
+		case <-w.feed.Done():
+			// The feed's last state change came before Done.
+			w.wakeAll()
+			return
+		case <-w.stop:
+			return
+		}
+		// Take the next channel before waking, so that a change while the
+		// consumers re-read wakes them again.
+		_, changed = w.feed.State()
+		w.wakeAll()
+	}
+}
+
 // Watch returns a Waker that is woken by changes for which match
-// returns true; a nil match matches every change. match runs on the
-// feed's goroutine for every change, deletes included, so it must be
-// fast and must not block: compare Row.Table first, and decode Row.Key
-// or Row.After only for rows of the right table. Consumers that wait for
+// returns true; a nil match matches every change. The feed calls match
+// for every change, deletes included, while it delivers the row, so it
+// must be fast and must not block: compare Row.Table first, and decode
+// Row.Key or Row.After only for rows of the right table. Consumers that wait for
 // the same thing should share one Waker; any number of goroutines may
 // wait on it.
 func (w *Wakeups) Watch(match func(Row) bool) *Waker {
@@ -96,6 +121,7 @@ func (w *Wakeups) Close() {
 	if w.closed.Swap(true) {
 		return
 	}
+	close(w.stop)
 	w.unsubscribe()
 	w.wakeAll()
 }
