@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -241,7 +242,8 @@ func TestFeedCatchUpError(t *testing.T) {
 	cfg := f.config(Target{Table: f.table("t")})
 	cfg.BackoffInitial = 10 * time.Millisecond
 	feed := start(t, cfg, rec.handler())
-	feed.requireStarted(t)
+	feed.waitState(t, StateRunning)
+	require.NoError(t, feed.Started(t.Context()))
 
 	cursors := rec.cursors()
 	require.Len(t, cursors, 3)
@@ -251,8 +253,12 @@ func TestFeedCatchUpError(t *testing.T) {
 	assert.Equal(t, 2, health.Restarts)
 	assert.ErrorContains(t, health.RestartErr, "catch-up failed")
 	assert.Equal(t, cursors[2], health.Cursor)
-	// Failures before the first start do not count as restarting.
-	assert.False(t, rec.sawState(StateRestarting))
+	// Every attempt starts, and each failure is a state change, before the
+	// first start too.
+	require.Eventually(t, func() bool { return rec.sawState(StateRunning) },
+		testTimeout, 10*time.Millisecond)
+	assert.Equal(t, []State{StateRestarting, StateStarting, StateRestarting, StateStarting,
+		StateRunning}, rec.seenStates())
 }
 
 // TestFeedPermanentErrors checks the errors that stop a feed.
@@ -266,6 +272,8 @@ func TestFeedPermanentErrors(t *testing.T) {
 	requireStopped := func(t *testing.T, cfg Config, kind error) {
 		t.Helper()
 		var rec recorder
+		var logs logRecorder
+		cfg.Logger = slog.New(&logs)
 		feed := start(t, cfg, rec.handler())
 		err := feed.result(t)
 		require.ErrorIs(t, err, ErrPermanent)
@@ -282,6 +290,14 @@ func TestFeedPermanentErrors(t *testing.T) {
 		assert.Equal(t, err, health.Err)
 		assert.Zero(t, health.Restarts)
 		assert.True(t, rec.sawState(StateStopped))
+
+		// A feed that never started logs a warning, not an error: the
+		// caller has the error and may fall back to polling.
+		level, ok := logs.level("changefeed cannot start")
+		assert.True(t, ok)
+		assert.Equal(t, slog.LevelWarn, level)
+		_, ok = logs.level("changefeed stopped on a permanent error")
+		assert.False(t, ok)
 	}
 
 	t.Run("unknown table", func(t *testing.T) {
@@ -326,7 +342,10 @@ func TestFeedPermanentErrors(t *testing.T) {
 		t.Parallel()
 		f.exec(t, "CREATE TABLE {db}.dropme (k INT PRIMARY KEY)")
 		var rec recorder
-		feed := start(t, f.config(Target{Table: f.table("dropme")}), rec.handler())
+		var logs logRecorder
+		cfg := f.config(Target{Table: f.table("dropme")})
+		cfg.Logger = slog.New(&logs)
+		feed := start(t, cfg, rec.handler())
 		feed.requireStarted(t)
 		f.exec(t, "INSERT INTO {db}.dropme VALUES (1)")
 		rec.waitRows(t, 1, key("dropme", `[1]`))
@@ -337,6 +356,9 @@ func TestFeedPermanentErrors(t *testing.T) {
 		t.Log(err)
 		assert.NoError(t, feed.Started(t.Context()), "it did start")
 		assert.Equal(t, StateStopped, feed.Health().State)
+		level, ok := logs.level("changefeed stopped on a permanent error")
+		assert.True(t, ok)
+		assert.Equal(t, slog.LevelError, level)
 	})
 }
 
@@ -451,16 +473,27 @@ func TestFeedRetriesStart(t *testing.T) {
 		BackoffMax:     5 * time.Millisecond,
 	})
 	require.NoError(t, err)
+	var rec recorder
+	feed.Subscribe(rec.handler())
 	ctx, cancel := context.WithCancel(t.Context())
 	errs := make(chan error, 1)
 	go func() { errs <- feed.Run(ctx) }()
 
+	// Started reports the first attempt's failure; the feed retries.
+	err = feed.Started(t.Context())
+	require.ErrorIs(t, err, ErrNotStarted)
+	assert.NotErrorIs(t, err, ErrPermanent)
+	assert.ErrorContains(t, err, "dial changefeed connection")
+	t.Log(err)
+
 	require.Eventually(t, func() bool { return feed.Health().Restarts >= 3 },
 		testTimeout, time.Millisecond)
 	health := feed.Health()
-	assert.Equal(t, StateStarting, health.State)
+	assert.Contains(t, []State{StateStarting, StateRestarting}, health.State)
 	assert.Error(t, health.RestartErr)
 	assert.Nil(t, health.Err)
+	assert.True(t, rec.sawState(StateRestarting))
+	assert.True(t, rec.sawState(StateStarting))
 
 	cancel()
 	require.NoError(t, <-errs)

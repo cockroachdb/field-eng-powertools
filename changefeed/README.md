@@ -45,14 +45,14 @@ own ordering, gap filling and fan-out to subscribers, subscribes a
 
 ```go
 feed.Subscribe(changefeed.Handler{
-	// Before each new feed's rows: send every subscriber back to the
-	// table, reading AS OF SYSTEM TIME cursor, so that the read and the
-	// feed meet without overlap or gap. (If the reading gateway reports
-	// that cursor "is in the future", its clock is far behind: retry
-	// shortly rather than read at the current time, which would leave a
-	// gap.)
+	// Each attempt, before its rows: resync every subscriber from the
+	// table AS OF SYSTEM TIME cursor, and follow the feed from there. The
+	// read and the feed meet without overlap or gap. (If the reading
+	// gateway reports that cursor "is in the future", its clock is far
+	// behind: retry shortly rather than read at the current time, which
+	// would leave a gap.)
 	CatchUp: func(ctx context.Context, cursor hlc.Time) error {
-		t.resyncAll(cursor)
+		t.resyncAndFollow(cursor)
 		return nil
 	},
 	// Must not block: publish into bounded per-key buffers that drop
@@ -66,33 +66,50 @@ feed.Subscribe(changefeed.Handler{
 		}
 		t.publish(row.Table, row.Key, row.After, row.Updated)
 	},
-})
-// Restarting or lagged: serve subscribers from the table until the feed
-// is running again. Watch Feed.State rather than Handler.State, which
-// waits behind every subscriber's handlers.
-go func() {
-	for ctx.Err() == nil {
-		state, changed := feed.State()
-		t.feedStateChanged(state)
-		select {
-		case <-changed:
-		case <-ctx.Done():
+	// CatchUp runs while the feed is starting. If that attempt fails, the
+	// feed moves to restarting, and the next attempt calls CatchUp again.
+	// Handler calls are ordered, so State never races CatchUp.
+	State: func(state changefeed.State) {
+		switch state {
+		case changefeed.StateStarting:
+			// The next CatchUp switches subscribers to the feed.
+		case changefeed.StateRunning:
+			t.follow() // Back from lagged.
+		default:
+			t.serveFromTable() // Restarting, lagged, stopped or closed.
 		}
-	}
-}()
-if err := feed.Started(ctx); errors.Is(err, changefeed.ErrPermanent) {
-	t.fallBackToPolling(err)
+	},
+})
+// Once Run is running (see above):
+switch err := feed.Started(ctx); {
+case err == nil:
+case errors.Is(err, changefeed.ErrPermanent):
+	t.fallBackToPolling(err) // For good: the feed has stopped.
+case errors.Is(err, changefeed.ErrNotStarted):
+	// The first attempt failed and the feed retries in the background.
+	// Subscribers are served from the table until a CatchUp.
+default:
+	return err // ctx ended.
 }
 ```
 
+State calls are prompt for restarts, which happen between attempts
+while no handler runs. A lag that another subscriber's blocked handler
+causes reaches State only once that handler returns. If that matters,
+also watch `Feed.State()` from a goroutine of your own, as `Wakeups`
+does. Two goroutines that apply states can then race, so apply a state
+from the watcher only while its change channel is still open.
+
 **Drops** the dedicated connection, cursor read, statement and option
 choice, run/restart/attempt loop with backoff, liveness timer, error
-classification, health counters, HLC cursor type and envelope decoding.
-In an existing production tailer that is roughly 300 to 400 lines, plus
-their tests. **Keeps** decoding of its own tables' `After` JSON,
-per-key buffers and de-duplication by `Row.Updated`, gap and tail
-checks, any row-level lag check (from `Row.Updated`), table reads and
-the switch to polling.
+classification, restart and resolved-lag counters, HLC cursor type and
+envelope decoding. In an existing production tailer that was about 350
+lines, plus their tests; the handlers and state mapping added back
+about 140. **Keeps** decoding of its own tables' `After` JSON, per-key
+buffers and de-duplication by `Row.Updated`, gap and tail checks, table
+reads and the switch to polling. A tailer with its own row-level lag
+check (from `Row.Updated`) also keeps that check, its own state and its
+lag-episode count.
 
 ## 2. A queue worker
 

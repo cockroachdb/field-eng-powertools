@@ -19,7 +19,9 @@ package changefeed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"reflect"
 	"regexp"
@@ -272,6 +274,44 @@ func (r *recorder) waitResolved(t *testing.T, ts hlc.Time) {
 	})
 }
 
+// seenStates returns the states the handler was told of, in order.
+func (r *recorder) seenStates() []State {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.states)
+}
+
+// logRecorder is a slog.Handler that records every message.
+type logRecorder struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (l *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *logRecorder) Handle(_ context.Context, record slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.records = append(l.records, record.Clone())
+	return nil
+}
+
+func (l *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *logRecorder) WithGroup(string) slog.Handler { return l }
+
+// level returns the level of the first message with the given text.
+func (l *logRecorder) level(message string) (slog.Level, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, record := range l.records {
+		if record.Message == message {
+			return record.Level, true
+		}
+	}
+	return 0, false
+}
+
 // sawState reports whether the handler was told of the state.
 func (r *recorder) sawState(state State) bool {
 	r.mu.Lock()
@@ -330,12 +370,20 @@ func run(t *testing.T, feed *Feed) *running {
 	return r
 }
 
-// requireStarted waits for the feed's first start.
+// requireStarted waits for the feed's first start. A first attempt
+// that fails on a transient error is logged, and the feed's retries
+// waited for.
 func (r *running) requireStarted(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
-	require.NoError(t, r.Started(ctx))
+	err := r.Started(ctx)
+	if errors.Is(err, ErrNotStarted) {
+		t.Logf("first attempt failed: %v", err)
+		r.waitState(t, StateRunning)
+		return
+	}
+	require.NoError(t, err)
 }
 
 // waitState waits until the feed is in the state.

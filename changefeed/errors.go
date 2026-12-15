@@ -52,7 +52,8 @@ var (
 
 // errRangefeedCheck is the server's error stand-in when the rangefeed
 // check, rather than the statement, finds rangefeeds disabled.
-var errRangefeedCheck = errors.New("SHOW CLUSTER SETTING kv.rangefeed.enabled returned false")
+var errRangefeedCheck = errors.New("rangefeeds require the kv.rangefeed.enabled setting " +
+	"(SHOW CLUSTER SETTING kv.rangefeed.enabled returned false)")
 
 // catchUpError wraps an error from a [Handler]'s CatchUp. It is never
 // permanent, even if it wraps a server error that would be: it comes

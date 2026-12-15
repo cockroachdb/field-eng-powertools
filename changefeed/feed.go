@@ -36,6 +36,11 @@ import (
 // before a feed started.
 var ErrClosed = errors.New("changefeed closed")
 
+// ErrNotStarted is returned by [Feed.Started], wrapping the latest
+// attempt's error, when attempts have failed and none has started yet.
+// The feed keeps retrying in the background.
+var ErrNotStarted = errors.New("changefeed has not started")
+
 // errSilent ends a feed that delivered no row within the liveness
 // timeout.
 var errSilent = errors.New("changefeed fell silent")
@@ -45,9 +50,12 @@ type State string
 
 // Feed states.
 const (
-	// StateStarting is a feed that has not started yet. It stays in this
-	// state, retrying with backoff, until a first feed starts or a
-	// permanent error stops it.
+	// StateStarting is a feed attempt in progress that has not started
+	// yet: it is dialing, reading its cursor, running the CatchUp
+	// handlers, or waiting for its statement to run for
+	// [Config.Startup] or deliver a row. Every attempt, the first
+	// included, begins in this state and leaves it for StateRunning or,
+	// if it fails first, StateRestarting.
 	StateStarting State = "starting"
 	// StateRunning is a feed that is delivering changes as they commit.
 	StateRunning State = "running"
@@ -56,11 +64,15 @@ const (
 	// behind or because handlers hold the feed up: changes still arrive,
 	// but late.
 	StateLagged State = "lagged"
-	// StateRestarting is a feed that failed or fell silent and is
-	// waiting to start again at a fresh cursor.
+	// StateRestarting is a feed whose last attempt failed or fell silent,
+	// waiting out the backoff before it starts again at a fresh cursor.
+	// Every failed attempt moves the feed to this state, whether or not
+	// the attempt had started, so that a failure is always a state
+	// change.
 	StateRestarting State = "restarting"
 	// StateStopped is a feed that stopped on a permanent error, which
-	// [Feed.Err] returns. It does not start again.
+	// [Feed.Err] returns: the error is set before the state changes. It
+	// does not start again.
 	StateStopped State = "stopped"
 	// StateClosed is a feed whose context ended.
 	StateClosed State = "closed"
@@ -117,6 +129,15 @@ type Handler struct {
 	// cursor. The new feed's rows reach Row only after every CatchUp has
 	// returned.
 	//
+	// CatchUp runs while the feed is in [StateStarting]. The feed moves
+	// to [StateRunning] once the attempt has started, and to
+	// [StateRestarting] if it fails first; the next attempt calls CatchUp
+	// again. Handler calls are ordered, so a consumer can follow the feed
+	// from CatchUp on and go back to the table when State reports
+	// StateRestarting. A consumer that waits for StateRunning instead
+	// serves from the table for up to [Config.Startup] after each start,
+	// by which time a busy table's first rows have arrived.
+	//
 	// If CatchUp returns an error, the feed restarts with backoff at a
 	// fresh cursor and calls every CatchUp again; such an error never
 	// stops the feed. The feed is shared, so the restart takes it down
@@ -168,9 +189,9 @@ type Feed struct {
 	// guarded by dispatchMu.
 	notified State
 
-	ran     atomic.Bool
-	started chan struct{} // Closed when a feed first starts.
-	done    chan struct{} // Closed when Run returns.
+	ran   atomic.Bool
+	tried chan struct{} // Closed when the first attempt starts or fails.
+	done  chan struct{} // Closed when Run returns.
 
 	mu struct {
 		sync.Mutex
@@ -183,6 +204,7 @@ type Feed struct {
 		attempt     uint64
 		confirmed   bool // The feed in progress has started.
 		everStarted bool
+		tried       bool // tried is closed.
 		// lagTimer checks the resolved lag of the feed in progress, which
 		// rows do too, so that a feed whose handlers hold it up still
 		// becomes lagged.
@@ -203,10 +225,10 @@ func New(cfg Config) (*Feed, error) {
 		return nil, err
 	}
 	f := &Feed{
-		cfg:     cfg,
-		stmt:    cfg.statement(),
-		started: make(chan struct{}),
-		done:    make(chan struct{}),
+		cfg:   cfg,
+		stmt:  cfg.statement(),
+		tried: make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 	f.handlers.Store(&[]*subscription{})
 	f.notified = StateStarting
@@ -271,7 +293,13 @@ func (f *Feed) Run(ctx context.Context) error {
 			if !ok {
 				permanent = &PermanentError{Kind: kind, Err: err}
 			}
-			f.cfg.Logger.Error("changefeed stopped on a permanent error", "error", permanent)
+			if !f.hasStarted() {
+				// An expected condition, such as rangefeeds being off on a new
+				// cluster, which the caller learns of from the error.
+				f.cfg.Logger.Warn("changefeed cannot start", "error", permanent)
+			} else {
+				f.cfg.Logger.Error("changefeed stopped on a permanent error", "error", permanent)
+			}
 			f.finish(StateStopped, permanent)
 			return permanent
 		}
@@ -307,6 +335,7 @@ func (f *Feed) newBackoff() retry.Backoff {
 // fails, ctx ends or it falls silent. It reports whether the feed
 // delivered a resolved timestamp, which proves it made progress.
 func (f *Feed) attempt(ctx context.Context) (progressed bool, _ error) {
+	f.starting()
 	// A gateway that does not answer must not hold up the restart.
 	setupCtx, cancelSetup := context.WithTimeout(ctx, f.cfg.Liveness)
 	defer cancelSetup()
@@ -468,13 +497,13 @@ func (f *Feed) confirmLocked(attempt uint64) {
 	f.mu.confirmed = true
 	first := !f.mu.everStarted
 	f.mu.everStarted = true
+	f.triedLocked()
 	restarts, cursor := f.mu.restarts, f.mu.cursor
 	f.enterLocked(StateRunning)
 	f.armLagLocked(attempt, f.cfg.now())
 	f.mu.Unlock()
 
 	if first {
-		close(f.started)
 		f.cfg.Logger.Debug("changefeed started", "cursor", cursor)
 	} else {
 		f.cfg.Logger.Info("changefeed restarted", "cursor", cursor, "restarts", restarts)
@@ -576,9 +605,8 @@ func (f *Feed) restart(err error, delay time.Duration) {
 	f.mu.restartErr = err
 	wasLive := f.mu.state == StateRunning || f.mu.state == StateLagged
 	firstFailure := f.mu.restarts == 1
-	if f.mu.everStarted {
-		f.enterLocked(StateRestarting)
-	}
+	f.triedLocked()
+	f.enterLocked(StateRestarting)
 	f.mu.Unlock()
 
 	if wasLive || firstFailure {
@@ -596,9 +624,36 @@ func (f *Feed) finish(state State, err error) {
 	f.mu.Lock()
 	f.mu.attempt++
 	f.mu.err = err
+	f.triedLocked()
 	f.enterLocked(state)
 	f.mu.Unlock()
 	f.notifyState()
+}
+
+// starting records that an attempt is under way.
+func (f *Feed) starting() {
+	f.dispatchMu.Lock()
+	defer f.dispatchMu.Unlock()
+	f.mu.Lock()
+	f.enterLocked(StateStarting)
+	f.mu.Unlock()
+	f.notifyState()
+}
+
+// triedLocked records that the first attempt has started or failed, or
+// that Run has returned. f.mu must be held.
+func (f *Feed) triedLocked() {
+	if !f.mu.tried {
+		f.mu.tried = true
+		close(f.tried)
+	}
+}
+
+// hasStarted reports whether a feed has ever started.
+func (f *Feed) hasStarted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mu.everStarted
 }
 
 // enterLocked moves to state and reports whether it changed. f.mu must
@@ -634,7 +689,8 @@ func (f *Feed) notifyState() {
 // Done returns a channel that is closed when [Feed.Run] returns.
 func (f *Feed) Done() <-chan struct{} { return f.done }
 
-// Err returns the permanent error the feed stopped on, or nil.
+// Err returns the permanent error the feed stopped on, or nil. It is
+// non-nil once [Feed.State] reports [StateStopped].
 func (f *Feed) Err() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -662,27 +718,39 @@ func (f *Feed) Health() Health {
 	return health
 }
 
-// Started blocks until a feed has started for the first time, and then
-// returns nil. It returns the permanent error if the feed stops before
-// it starts, [ErrClosed] if the feed's context ends first, and ctx's
-// error if ctx ends first. A feed has started once its statement has run
-// for [Config.Startup] without an error, or has delivered a row.
+// Started blocks until the feed's first attempt has started or failed,
+// and reports how the feed's start went:
+//   - nil once a feed has started, whatever happened since;
+//   - the latest attempt's error, wrapped with [ErrNotStarted], if
+//     attempts have failed and none has started yet. The feed keeps
+//     retrying: poll meanwhile, and watch [Feed.State] for
+//     [StateRunning];
+//   - the [*PermanentError] if the feed stopped before it started;
+//   - [ErrClosed] if the feed's context ended before a feed started;
+//   - ctx's error if ctx ends first.
+//
+// A feed has started once its statement has run for [Config.Startup]
+// without an error, or has delivered a row.
 func (f *Feed) Started(ctx context.Context) error {
 	select {
-	case <-f.started:
-		return nil
-	case <-f.done:
-		select {
-		case <-f.started:
-			return nil
-		default:
-		}
-		if err := f.Err(); err != nil {
-			return err
-		}
-		return ErrClosed
+	case <-f.tried:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case f.mu.everStarted:
+		return nil
+	case f.mu.err != nil:
+		return f.mu.err
+	case f.mu.state == StateClosed:
+		return ErrClosed
+	case f.mu.restartErr != nil:
+		return fmt.Errorf("%w: %w", ErrNotStarted, f.mu.restartErr)
+	default:
+		// Run returned without a permanent error or a failed attempt.
+		return ErrClosed
 	}
 }
 
