@@ -211,7 +211,9 @@ func TestFeedLag(t *testing.T) {
 	health := feed.Health()
 	assert.Equal(t, 1, health.LagEpisodes)
 	assert.Greater(t, health.ResolvedLag, time.Minute)
-	assert.True(t, rec.sawState(StateLagged))
+	// State handlers hear of a change just after Feed.State reports it.
+	assert.Eventually(t, func() bool { return rec.sawState(StateLagged) },
+		testTimeout, 10*time.Millisecond)
 	assert.False(t, StateLagged.Live())
 
 	skew.Store(0)
@@ -383,6 +385,7 @@ func TestFeedRangefeedsDisabled(t *testing.T) {
 		feed, err := New(cfg)
 		require.NoError(t, err)
 		hub := NewWakeups(feed, DefaultDebounce)
+		t.Cleanup(hub.Close)
 		waker := hub.Watch(nil)
 		wake, live := waker.Get()
 		assert.False(t, live)
@@ -392,12 +395,9 @@ func TestFeedRangefeedsDisabled(t *testing.T) {
 		require.ErrorIs(t, err, errRangefeedCheck, "the check, not the statement, found it")
 		t.Log(err)
 
-		// The waker was woken, and reports that it is time to poll.
-		select {
-		case <-wake:
-		default:
-			t.Fatal("waker not woken when the feed stopped")
-		}
+		// The waker is woken, from the Wakeups goroutine that watches the
+		// feed's state, and reports that it is time to poll.
+		require.True(t, waitClosed(wake, testTimeout), "waker woken when the feed stopped")
 		_, live = waker.Get()
 		assert.False(t, live)
 		assert.ErrorIs(t, feed.Err(), ErrRangefeedsDisabled)
